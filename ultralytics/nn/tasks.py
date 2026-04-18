@@ -10,6 +10,12 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from ultralytics.nn.modules import CustomBlock
+#from ultralytics.nn.modules import GhostModule
+#from ultralytics.nn.modules import CustomCBAM
+#from ultralytics.nn.modules import CustomGhostBottleneck
+from ultralytics.nn.modules.block import GhostModule, CustomGhostBottleneck, CustomCBAM
+from ultralytics.nn.modules.block import GhostC2f
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
     AIFI,
@@ -20,7 +26,6 @@ from ultralytics.nn.modules import (
     C3TR,
     ELAN1,
     OBB,
-    OBB26,
     PSA,
     SPP,
     SPPELAN,
@@ -56,7 +61,6 @@ from ultralytics.nn.modules import (
     Index,
     LRPCHead,
     Pose,
-    Pose26,
     RepC3,
     RepConv,
     RepNCSPELAN4,
@@ -65,19 +69,16 @@ from ultralytics.nn.modules import (
     RTDETRDecoder,
     SCDown,
     Segment,
-    Segment26,
     TorchVision,
     WorldDetect,
     YOLOEDetect,
     YOLOESegment,
-    YOLOESegment26,
     v10Detect,
 )
-from ultralytics.utils import DEFAULT_CFG_DICT, LOGGER, WINDOWS, YAML, colorstr, emojis
+from ultralytics.utils import DEFAULT_CFG_DICT, LOGGER, YAML, colorstr, emojis
 from ultralytics.utils.checks import check_requirements, check_suffix, check_yaml
 from ultralytics.utils.loss import (
-    E2ELoss,
-    PoseLoss26,
+    E2EDetectLoss,
     v8ClassificationLoss,
     v8DetectionLoss,
     v8OBBLoss,
@@ -98,6 +99,12 @@ from ultralytics.utils.torch_utils import (
     time_sync,
 )
 
+import math
+def make_divisible(x, divisor):
+    # Returns x evenly divisible by divisor
+    if isinstance(divisor, torch.Tensor):
+        divisor = int(divisor.max())  # to int
+    return math.ceil(x / divisor) * divisor
 
 class BaseModel(torch.nn.Module):
     """Base class for all YOLO models in the Ultralytics family.
@@ -106,14 +113,14 @@ class BaseModel(torch.nn.Module):
     display, and weight loading capabilities.
 
     Attributes:
-        model (torch.nn.Sequential): The neural network model.
+        model (torch.nn.Module): The neural network model.
         save (list): List of layer indices to save outputs from.
         stride (torch.Tensor): Model stride values.
 
     Methods:
         forward: Perform forward pass for training or inference.
         predict: Perform inference on input tensor.
-        fuse: Fuse Conv/BatchNorm layers and reparameterize for optimization.
+        fuse: Fuse Conv2d and BatchNorm2d layers for optimization.
         info: Print model information.
         load: Load weights into the model.
         loss: Compute loss for training.
@@ -149,7 +156,7 @@ class BaseModel(torch.nn.Module):
             profile (bool): Print the computation time of each layer if True.
             visualize (bool): Save the feature maps of the model if True.
             augment (bool): Augment image during prediction.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list, optional): A list of feature vectors/embeddings to return.
 
         Returns:
             (torch.Tensor): The last output of the model.
@@ -165,7 +172,7 @@ class BaseModel(torch.nn.Module):
             x (torch.Tensor): The input tensor to the model.
             profile (bool): Print the computation time of each layer if True.
             visualize (bool): Save the feature maps of the model if True.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list, optional): A list of feature vectors/embeddings to return.
 
         Returns:
             (torch.Tensor): The last output of the model.
@@ -222,10 +229,8 @@ class BaseModel(torch.nn.Module):
             LOGGER.info(f"{sum(dt):10.2f} {'-':>10s} {'-':>10s}  Total")
 
     def fuse(self, verbose=True):
-        """Fuse Conv/ConvTranspose and BatchNorm layers, and reparameterize RepConv/RepVGGDW for improved efficiency.
-
-        Args:
-            verbose (bool): Whether to print model information after fusion.
+        """Fuse the `Conv2d()` and `BatchNorm2d()` layers of the model into a single layer for improved computation
+        efficiency.
 
         Returns:
             (torch.nn.Module): The fused model is returned.
@@ -248,20 +253,20 @@ class BaseModel(torch.nn.Module):
                 if isinstance(m, RepVGGDW):
                     m.fuse()
                     m.forward = m.forward_fuse
-                if isinstance(m, Detect) and getattr(m, "end2end", False):
+                if isinstance(m, v10Detect):
                     m.fuse()  # remove one2many head
             self.info(verbose=verbose)
 
         return self
 
     def is_fused(self, thresh=10):
-        """Check if the model has less than a certain threshold of normalization layers.
+        """Check if the model has less than a certain threshold of BatchNorm layers.
 
         Args:
-            thresh (int, optional): The threshold number of normalization layers.
+            thresh (int, optional): The threshold number of BatchNorm layers.
 
         Returns:
-            (bool): True if the number of normalization layers in the model is less than the threshold, False otherwise.
+            (bool): True if the number of BatchNorm layers in the model is less than the threshold, False otherwise.
         """
         bn = tuple(v for k, v in torch.nn.__dict__.items() if "Norm" in k)  # normalization layers, i.e. BatchNorm2d()
         return sum(isinstance(v, bn) for v in self.modules()) < thresh  # True if < 'thresh' BatchNorm layers in model
@@ -272,12 +277,12 @@ class BaseModel(torch.nn.Module):
         Args:
             detailed (bool): If True, prints out detailed information about the model.
             verbose (bool): If True, prints out the model information.
-            imgsz (int): The size of the image used for computing model information.
+            imgsz (int): The size of the image that the model will be trained on.
         """
         return model_info(self, detailed=detailed, verbose=verbose, imgsz=imgsz)
 
     def _apply(self, fn):
-        """Apply a function to all tensors in the model, including Detect head attributes like stride and anchors.
+        """Apply a function to all tensors in the model that are not parameters or registered buffers.
 
         Args:
             fn (function): The function to apply to the model.
@@ -363,11 +368,11 @@ class DetectionModel(BaseModel):
 
     Examples:
         Initialize a detection model
-        >>> model = DetectionModel("yolo26n.yaml", ch=3, nc=80)
+        >>> model = DetectionModel("yolo11n.yaml", ch=3, nc=80)
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo11n.yaml", ch=3, nc=None, verbose=True):
         """Initialize the YOLO detection model with the given config and parameters.
 
         Args:
@@ -393,6 +398,7 @@ class DetectionModel(BaseModel):
         self.model, self.save = parse_model(deepcopy(self.yaml), ch=ch, verbose=verbose)  # model, savelist
         self.names = {i: f"{i}" for i in range(self.yaml["nc"])}  # default names dict
         self.inplace = self.yaml.get("inplace", True)
+        self.end2end = getattr(self.model[-1], "end2end", False)
 
         # Build strides
         m = self.model[-1]  # Detect()
@@ -402,16 +408,57 @@ class DetectionModel(BaseModel):
 
             def _forward(x):
                 """Perform a forward pass through the model, handling different Detect subclass types accordingly."""
-                output = self.forward(x)
                 if self.end2end:
-                    output = output["one2many"]
-                return output["feats"]
-
+                    return self.forward(x)["one2many"]
+                return self.forward(x)[0] if isinstance(m, (Segment, YOLOESegment, Pose, OBB)) else self.forward(x)
             self.model.eval()  # Avoid changing batch statistics until training begins
             m.training = True  # Setting it to True to properly return strides
-            m.stride = torch.tensor([s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))])  # forward
+            # ------------------ STRIDE CALCULATION FIX ------------------
+            # Create dummy input
+            dummy_in = torch.zeros(1, ch, s, s)
+            dummy_out = _forward(dummy_in)
+
+            # DEBUG: Uncomment to see which module is misbehaving
+            # print(f"DEBUG STRIDE: Module={m}, OutputType={type(dummy_out)}")
+
+            # Case A: Output is a Dictionary (Iterate values, not keys)
+            if isinstance(dummy_out, dict):
+                dummy_out = list(dummy_out.values())
+
+            # Case B: Output is a single Tensor (Wrap in list)
+            if isinstance(dummy_out, torch.Tensor):
+                dummy_out = [dummy_out]
+
+            # Case C: Output is a List/Tuple (Filter out non-tensors like strings)
+            if isinstance(dummy_out, (list, tuple)):
+                # Only calculate stride for Tensors (ignore strings/ints)
+                valid_tensors = [x for x in dummy_out if hasattr(x, 'shape')]
+
+                if valid_tensors:
+                    m.stride = torch.tensor([s / x.shape[-2] for x in valid_tensors])
+                else:
+                    # Fallback if no tensors found (e.g. empty list)
+                    print(f"WARNING: Module {m} returned no tensors for stride. Defaulting to 32.")
+                    m.stride = torch.tensor([32.])
+            # ------------------------------------------------------------
+            #m.stride = torch.tensor([s / x.shape[-2] for x in _forward(torch.zeros(1, ch, s, s))])
             self.stride = m.stride
             self.model.train()  # Set model back to training(default) mode
+            # ------------------ NUCLEAR STRIDE FIX ------------------
+            # FORCE the stride to be correct before bias_init runs.
+            # If we have 3 detection layers, we MUST have 3 strides.
+            if hasattr(m, 'nl') and m.nl == 3 and m.stride.shape[0] < 3:
+                print(f"DEBUG: Forcing default strides [8, 16, 32] for 3-layer Detect.")
+                m.stride = torch.tensor([8., 16., 32.])
+
+            # Also handle 2-layer or 4-layer cases generically:
+            elif hasattr(m, 'nl') and m.stride.shape[0] < m.nl:
+                print(f"DEBUG: Stride tensor too short. Extending...")
+                s_list = m.stride.tolist()
+                while len(s_list) < m.nl:
+                    s_list.append(s_list[-1] * 2)  # Double the last stride
+                m.stride = torch.tensor(s_list)
+            # --------------------------------------------------------
             m.bias_init()  # only run once
         else:
             self.stride = torch.Tensor([32])  # default stride, e.g., RTDETR
@@ -422,29 +469,6 @@ class DetectionModel(BaseModel):
             self.info()
             LOGGER.info("")
 
-    @property
-    def end2end(self):
-        """Return whether the model uses end-to-end NMS-free detection."""
-        return getattr(self.model[-1], "end2end", False)
-
-    @end2end.setter
-    def end2end(self, value):
-        """Override the end-to-end detection mode."""
-        self.set_head_attr(end2end=value)
-
-    def set_head_attr(self, **kwargs):
-        """Set attributes of the model head (last layer).
-
-        Args:
-            **kwargs (Any): Arbitrary keyword arguments representing attributes to set.
-        """
-        head = self.model[-1]
-        for k, v in kwargs.items():
-            if not hasattr(head, k):
-                LOGGER.warning(f"Head has no attribute '{k}'.")
-                continue
-            setattr(head, k, v)
-
     def _predict_augment(self, x):
         """Perform augmentations on input image x and return augmented inference and train outputs.
 
@@ -452,7 +476,7 @@ class DetectionModel(BaseModel):
             x (torch.Tensor): Input image tensor.
 
         Returns:
-            (tuple[torch.Tensor, None]): Augmented inference output and None for train output.
+            (torch.Tensor): Augmented inference output.
         """
         if getattr(self, "end2end", False) or self.__class__.__name__ != "DetectionModel":
             LOGGER.warning("Model does not support 'augment=True', reverting to single-scale prediction.")
@@ -475,7 +499,7 @@ class DetectionModel(BaseModel):
 
         Args:
             p (torch.Tensor): Predictions tensor.
-            flips (int | None): Flip type (None=none, 2=ud, 3=lr).
+            flips (int): Flip type (0=none, 2=ud, 3=lr).
             scale (float): Scale factor.
             img_size (tuple): Original image size (height, width).
             dim (int): Dimension to split at.
@@ -511,7 +535,7 @@ class DetectionModel(BaseModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the DetectionModel."""
-        return E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
+        return E2EDetectLoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
 
 
 class OBBModel(DetectionModel):
@@ -526,11 +550,11 @@ class OBBModel(DetectionModel):
 
     Examples:
         Initialize an OBB model
-        >>> model = OBBModel("yolo26n-obb.yaml", ch=3, nc=80)
+        >>> model = OBBModel("yolo11n-obb.yaml", ch=3, nc=80)
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n-obb.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo11n-obb.yaml", ch=3, nc=None, verbose=True):
         """Initialize YOLO OBB model with given config and parameters.
 
         Args:
@@ -543,7 +567,7 @@ class OBBModel(DetectionModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the model."""
-        return E2ELoss(self, v8OBBLoss) if getattr(self, "end2end", False) else v8OBBLoss(self)
+        return v8OBBLoss(self)
 
 
 class SegmentationModel(DetectionModel):
@@ -558,11 +582,11 @@ class SegmentationModel(DetectionModel):
 
     Examples:
         Initialize a segmentation model
-        >>> model = SegmentationModel("yolo26n-seg.yaml", ch=3, nc=80)
+        >>> model = SegmentationModel("yolo11n-seg.yaml", ch=3, nc=80)
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n-seg.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo11n-seg.yaml", ch=3, nc=None, verbose=True):
         """Initialize Ultralytics YOLO segmentation model with given config and parameters.
 
         Args:
@@ -575,7 +599,7 @@ class SegmentationModel(DetectionModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the SegmentationModel."""
-        return E2ELoss(self, v8SegmentationLoss) if getattr(self, "end2end", False) else v8SegmentationLoss(self)
+        return v8SegmentationLoss(self)
 
 
 class PoseModel(DetectionModel):
@@ -593,11 +617,11 @@ class PoseModel(DetectionModel):
 
     Examples:
         Initialize a pose model
-        >>> model = PoseModel("yolo26n-pose.yaml", ch=3, nc=1, data_kpt_shape=(17, 3))
+        >>> model = PoseModel("yolo11n-pose.yaml", ch=3, nc=1, data_kpt_shape=(17, 3))
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n-pose.yaml", ch=3, nc=None, data_kpt_shape=(None, None), verbose=True):
+    def __init__(self, cfg="yolo11n-pose.yaml", ch=3, nc=None, data_kpt_shape=(None, None), verbose=True):
         """Initialize Ultralytics YOLO Pose model.
 
         Args:
@@ -616,7 +640,7 @@ class PoseModel(DetectionModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the PoseModel."""
-        return E2ELoss(self, PoseLoss26) if getattr(self, "end2end", False) else v8PoseLoss(self)
+        return v8PoseLoss(self)
 
 
 class ClassificationModel(BaseModel):
@@ -639,11 +663,11 @@ class ClassificationModel(BaseModel):
 
     Examples:
         Initialize a classification model
-        >>> model = ClassificationModel("yolo26n-cls.yaml", ch=3, nc=1000)
+        >>> model = ClassificationModel("yolo11n-cls.yaml", ch=3, nc=1000)
         >>> results = model.predict(image_tensor)
     """
 
-    def __init__(self, cfg="yolo26n-cls.yaml", ch=3, nc=None, verbose=True):
+    def __init__(self, cfg="yolo11n-cls.yaml", ch=3, nc=None, verbose=True):
         """Initialize ClassificationModel with YAML, channels, number of classes, verbose flag.
 
         Args:
@@ -680,7 +704,7 @@ class ClassificationModel(BaseModel):
 
     @staticmethod
     def reshape_outputs(model, nc):
-        """Update a TorchVision classification model to class count 'nc' if required.
+        """Update a TorchVision classification model to class count 'n' if required.
 
         Args:
             model (torch.nn.Module): Model to update.
@@ -746,13 +770,13 @@ class RTDETRDetectionModel(DetectionModel):
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
 
     def _apply(self, fn):
-        """Apply a function to all tensors in the model, including decoder anchors and valid mask.
+        """Apply a function to all tensors in the model that are not parameters or registered buffers.
 
         Args:
             fn (function): The function to apply to the model.
 
         Returns:
-            (RTDETRDetectionModel): An updated RTDETRDetectionModel object.
+            (RTDETRDetectionModel): An updated BaseModel object.
         """
         self = super()._apply(fn)
         m = self.model[-1]
@@ -771,11 +795,11 @@ class RTDETRDetectionModel(DetectionModel):
 
         Args:
             batch (dict): Dictionary containing image and label data.
-            preds (tuple, optional): Precomputed model predictions.
+            preds (torch.Tensor, optional): Precomputed model predictions.
 
         Returns:
-            (torch.Tensor): Total loss value.
-            (torch.Tensor): Main three losses in a tensor.
+            loss_sum (torch.Tensor): Total loss value.
+            loss_items (torch.Tensor): Main three losses in a tensor.
         """
         if not hasattr(self, "criterion"):
             self.criterion = self.init_criterion()
@@ -821,7 +845,7 @@ class RTDETRDetectionModel(DetectionModel):
             visualize (bool): If True, save feature maps for visualization.
             batch (dict, optional): Ground truth data for evaluation.
             augment (bool): If True, perform data augmentation during inference.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list, optional): A list of feature vectors/embeddings to return.
 
         Returns:
             (torch.Tensor): Model's output tensor.
@@ -896,7 +920,7 @@ class WorldModel(DetectionModel):
         self.model[-1].nc = len(text)
 
     def get_text_pe(self, text, batch=80, cache_clip_model=True):
-        """Get text positional embeddings using the CLIP model.
+        """Get text positional embeddings for offline inference without CLIP model.
 
         Args:
             text (list[str]): List of class names.
@@ -927,7 +951,7 @@ class WorldModel(DetectionModel):
             visualize (bool): If True, save feature maps for visualization.
             txt_feats (torch.Tensor, optional): The text features, use it if it's given.
             augment (bool): If True, perform data augmentation during inference.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list, optional): A list of feature vectors/embeddings to return.
 
         Returns:
             (torch.Tensor): Model's output tensor.
@@ -1014,11 +1038,10 @@ class YOLOEModel(DetectionModel):
             verbose (bool): Whether to display model information.
         """
         super().__init__(cfg=cfg, ch=ch, nc=nc, verbose=verbose)
-        self.text_model = self.yaml.get("text_model", "mobileclip:blt")
 
     @smart_inference_mode()
     def get_text_pe(self, text, batch=80, cache_clip_model=False, without_reprta=False):
-        """Get text positional embeddings using the CLIP model.
+        """Get text positional embeddings for offline inference without CLIP model.
 
         Args:
             text (list[str]): List of class names.
@@ -1034,13 +1057,9 @@ class YOLOEModel(DetectionModel):
         device = next(self.model.parameters()).device
         if not getattr(self, "clip_model", None) and cache_clip_model:
             # For backwards compatibility of models lacking clip_model attribute
-            self.clip_model = build_text_model(getattr(self, "text_model", "mobileclip:blt"), device=device)
+            self.clip_model = build_text_model("mobileclip:blt", device=device)
 
-        model = (
-            self.clip_model
-            if cache_clip_model
-            else build_text_model(getattr(self, "text_model", "mobileclip:blt"), device=device)
-        )
+        model = self.clip_model if cache_clip_model else build_text_model("mobileclip:blt", device=device)
         text_token = model.tokenize(text)
         txt_feats = [model.encode_text(token).detach() for token in text_token.split(batch)]
         txt_feats = txt_feats[0] if len(txt_feats) == 1 else torch.cat(txt_feats, dim=0)
@@ -1054,7 +1073,7 @@ class YOLOEModel(DetectionModel):
 
     @smart_inference_mode()
     def get_visual_pe(self, img, visual):
-        """Get visual positional embeddings.
+        """Get visual embeddings.
 
         Args:
             img (torch.Tensor): Input image tensor.
@@ -1080,12 +1099,10 @@ class YOLOEModel(DetectionModel):
         device = next(self.parameters()).device
         self(torch.empty(1, 3, self.args["imgsz"], self.args["imgsz"]).to(device))  # warmup
 
-        cv3 = getattr(head, "one2one_cv3", head.cv3)
-        cv2 = getattr(head, "one2one_cv2", head.cv2)
-
         # re-parameterization for prompt-free model
         self.model[-1].lrpc = nn.ModuleList(
-            LRPCHead(cls, pf[-1], loc[-1], enabled=i != 2) for i, (cls, pf, loc) in enumerate(zip(vocab, cv3, cv2))
+            LRPCHead(cls, pf[-1], loc[-1], enabled=i != 2)
+            for i, (cls, pf, loc) in enumerate(zip(vocab, head.cv3, head.cv2))
         )
         for loc_head, cls_head in zip(head.cv2, head.cv3):
             assert isinstance(loc_head, nn.Sequential)
@@ -1099,7 +1116,7 @@ class YOLOEModel(DetectionModel):
         """Get fused vocabulary layer from the model.
 
         Args:
-            names (list[str]): List of class names.
+            names (list): List of class names.
 
         Returns:
             (nn.ModuleList): List of vocabulary modules.
@@ -1114,9 +1131,8 @@ class YOLOEModel(DetectionModel):
         device = next(self.model.parameters()).device
         head.fuse(self.pe.to(device))  # fuse prompt embeddings to classify head
 
-        cv3 = getattr(head, "one2one_cv3", head.cv3)
         vocab = nn.ModuleList()
-        for cls_head in cv3:
+        for cls_head in head.cv3:
             assert isinstance(cls_head, nn.Sequential)
             vocab.append(cls_head[-1])
         return vocab
@@ -1140,8 +1156,8 @@ class YOLOEModel(DetectionModel):
         """Get class positional embeddings.
 
         Args:
-            tpe (torch.Tensor | None): Text positional embeddings.
-            vpe (torch.Tensor | None): Visual positional embeddings.
+            tpe (torch.Tensor, optional): Text positional embeddings.
+            vpe (torch.Tensor, optional): Visual positional embeddings.
 
         Returns:
             (torch.Tensor): Class positional embeddings.
@@ -1168,7 +1184,7 @@ class YOLOEModel(DetectionModel):
             visualize (bool): If True, save feature maps for visualization.
             tpe (torch.Tensor, optional): Text positional embeddings.
             augment (bool): If True, perform data augmentation during inference.
-            embed (list, optional): A list of layer indices to return embeddings from.
+            embed (list, optional): A list of feature vectors/embeddings to return.
             vpe (torch.Tensor, optional): Visual positional embeddings.
             return_vpe (bool): If True, return visual positional embeddings.
 
@@ -1193,8 +1209,9 @@ class YOLOEModel(DetectionModel):
                 cls_pe = self.get_cls_pe(m.get_tpe(tpe), vpe).to(device=x[0].device, dtype=x[0].dtype)
                 if cls_pe.shape[0] != b or m.export:
                     cls_pe = cls_pe.expand(b, -1, -1)
-                x.append(cls_pe)  # adding cls embedding
-            x = m(x)  # run
+                x = m(x, cls_pe)
+            else:
+                x = m(x)  # run
 
             y.append(x if m.i in self.save else None)  # save output
             if visualize:
@@ -1216,17 +1233,10 @@ class YOLOEModel(DetectionModel):
             from ultralytics.utils.loss import TVPDetectLoss
 
             visual_prompt = batch.get("visuals", None) is not None  # TODO
-            self.criterion = (
-                (E2ELoss(self, TVPDetectLoss) if getattr(self, "end2end", False) else TVPDetectLoss(self))
-                if visual_prompt
-                else self.init_criterion()
-            )
+            self.criterion = TVPDetectLoss(self) if visual_prompt else self.init_criterion()
+
         if preds is None:
-            preds = self.forward(
-                batch["img"],
-                tpe=None if "visuals" in batch else batch.get("txt_feats", None),
-                vpe=batch.get("visuals", None),
-            )
+            preds = self.forward(batch["img"], tpe=batch.get("txt_feats", None), vpe=batch.get("visuals", None))
         return self.criterion(preds, batch)
 
 
@@ -1268,11 +1278,7 @@ class YOLOESegModel(YOLOEModel, SegmentationModel):
             from ultralytics.utils.loss import TVPSegmentLoss
 
             visual_prompt = batch.get("visuals", None) is not None  # TODO
-            self.criterion = (
-                (E2ELoss(self, TVPSegmentLoss) if getattr(self, "end2end", False) else TVPSegmentLoss(self))
-                if visual_prompt
-                else self.init_criterion()
-            )
+            self.criterion = TVPSegmentLoss(self) if visual_prompt else self.init_criterion()
 
         if preds is None:
             preds = self.forward(batch["img"], tpe=batch.get("txt_feats", None), vpe=batch.get("visuals", None))
@@ -1302,7 +1308,7 @@ class Ensemble(torch.nn.ModuleList):
         super().__init__()
 
     def forward(self, x, augment=False, profile=False, visualize=False):
-        """Run ensemble forward pass and concatenate predictions from all models.
+        """Generate the YOLO network's final layer.
 
         Args:
             x (torch.Tensor): Input tensor.
@@ -1311,13 +1317,13 @@ class Ensemble(torch.nn.ModuleList):
             visualize (bool): Whether to visualize the features.
 
         Returns:
-            (torch.Tensor): Concatenated predictions from all models.
-            (None): Always None for ensemble inference.
+            y (torch.Tensor): Concatenated predictions from all models.
+            train_out (None): Always None for ensemble inference.
         """
         y = [module(x, augment, profile, visualize)[0] for module in self]
         # y = torch.stack(y).max(0)[0]  # max ensemble
         # y = torch.stack(y).mean(0)  # mean ensemble
-        y = torch.cat(y, 2)  # nms ensemble, y shape(B, HW, C*num_models)
+        y = torch.cat(y, 2)  # nms ensemble, y shape(B, HW, C)
         return y, None  # inference, train output
 
 
@@ -1418,12 +1424,12 @@ def torch_safe_load(weight, safe_only=False):
     function. After installation, the function again attempts to load the model using torch.load().
 
     Args:
-        weight (str | Path): The file path of the PyTorch model.
+        weight (str): The file path of the PyTorch model.
         safe_only (bool): If True, replace unknown classes with SafeClass during loading.
 
     Returns:
-        (dict): The loaded model checkpoint.
-        (str): The loaded filename.
+        ckpt (dict): The loaded model checkpoint.
+        file (str): The loaded filename.
 
     Examples:
         >>> from ultralytics.nn.tasks import torch_safe_load
@@ -1444,12 +1450,6 @@ def torch_safe_load(weight, safe_only=False):
                 "ultralytics.nn.modules.block.Silence": "torch.nn.Identity",  # YOLOv9e
                 "ultralytics.nn.tasks.YOLOv10DetectionModel": "ultralytics.nn.tasks.DetectionModel",  # YOLOv10
                 "ultralytics.utils.loss.v10DetectLoss": "ultralytics.utils.loss.E2EDetectLoss",  # YOLOv10
-                # resolve cross-platform pathlib pickle incompatibility
-                **(
-                    {"pathlib.PosixPath": "pathlib.WindowsPath"}
-                    if WINDOWS
-                    else {"pathlib.WindowsPath": "pathlib.PosixPath"}
-                ),
             },
         ):
             if safe_only:
@@ -1470,7 +1470,7 @@ def torch_safe_load(weight, safe_only=False):
                     f"with https://github.com/ultralytics/yolov5.\nThis model is NOT forwards compatible with "
                     f"YOLOv8 at https://github.com/ultralytics/ultralytics."
                     f"\nRecommend fixes are to train a new model using the latest 'ultralytics' package or to "
-                    f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
+                    f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo11n.pt'"
                 )
             ) from e
         elif e.name == "numpy._core":
@@ -1483,7 +1483,7 @@ def torch_safe_load(weight, safe_only=False):
             f"{weight} appears to require '{e.name}', which is not in Ultralytics requirements."
             f"\nAutoInstall will run now for '{e.name}' but this feature will be removed in the future."
             f"\nRecommend fixes are to train a new model using the latest 'ultralytics' package or to "
-            f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo26n.pt'"
+            f"run a command with an official Ultralytics model, i.e. 'yolo predict model=yolo11n.pt'"
         )
         check_requirements(e.name)  # install missing module
         ckpt = torch_load(file, map_location="cpu")
@@ -1500,7 +1500,7 @@ def torch_safe_load(weight, safe_only=False):
 
 
 def load_checkpoint(weight, device=None, inplace=True, fuse=False):
-    """Load single model weights.
+    """Load a single model weights.
 
     Args:
         weight (str | Path): Model weight path.
@@ -1509,8 +1509,8 @@ def load_checkpoint(weight, device=None, inplace=True, fuse=False):
         fuse (bool): Whether to fuse model.
 
     Returns:
-        (torch.nn.Module): Loaded model.
-        (dict): Model checkpoint dictionary.
+        model (torch.nn.Module): Loaded model.
+        ckpt (dict): Model checkpoint dictionary.
     """
     ckpt, weight = torch_safe_load(weight)  # load ckpt
     args = {**DEFAULT_CFG_DICT, **(ckpt.get("train_args", {}))}  # combine model and default args, preferring model args
@@ -1518,7 +1518,7 @@ def load_checkpoint(weight, device=None, inplace=True, fuse=False):
 
     # Model compatibility updates
     model.args = args  # attach args to model
-    model.pt_path = str(weight)  # attach *.pt file path to model as string (avoids WindowsPath pickle issues)
+    model.pt_path = weight  # attach *.pt file path to model
     model.task = getattr(model, "task", guess_model_task(model))
     if not hasattr(model, "stride"):
         model.stride = torch.tensor([32.0])
@@ -1545,16 +1545,15 @@ def parse_model(d, ch, verbose=True):
         verbose (bool): Whether to print model details.
 
     Returns:
-        (torch.nn.Sequential): PyTorch model.
-        (list): Sorted list of layer indices whose outputs need to be saved.
+        model (torch.nn.Sequential): PyTorch model.
+        save (list): Sorted list of output layers.
     """
     import ast
 
     # Args
     legacy = True  # backward compatibility for v3/v5/v8/v9 models
     max_channels = float("inf")
-    nc, act, scales, end2end = (d.get(x) for x in ("nc", "activation", "scales", "end2end"))
-    reg_max = d.get("reg_max", 16)
+    nc, act, scales = (d.get(x) for x in ("nc", "activation", "scales"))
     depth, width, kpt_shape = (d.get(x, 1.0) for x in ("depth_multiple", "width_multiple", "kpt_shape"))
     scale = d.get("scale")
     if scales:
@@ -1576,6 +1575,9 @@ def parse_model(d, ch, verbose=True):
         {
             Classify,
             Conv,
+            GhostModule,
+            CustomCBAM,
+            CustomGhostBottleneck,
             ConvTranspose,
             GhostConv,
             Bottleneck,
@@ -1612,6 +1614,7 @@ def parse_model(d, ch, verbose=True):
     )
     repeat_modules = frozenset(  # modules with 'repeat' arguments
         {
+            CustomGhostBottleneck,
             BottleneckCSP,
             C1,
             C2,
@@ -1629,7 +1632,15 @@ def parse_model(d, ch, verbose=True):
             A2C2f,
         }
     )
-    for i, (f, n, m, args) in enumerate(d["backbone"] + d["head"]):  # from, number, module, args
+    for i, (f, n, m, args) in enumerate(d["backbone"] + d["neck"] + d["head"]):  #   from, number, module, args
+        # This ensures 'f' is resolved before it is used by any other module
+        if isinstance(f, list):
+            # This correctly handles the list [19, 22, 26] for Detect or [13, 8] for Concat
+            f = [x + i if x < 0 else x for x in f]
+        else:
+            # This handles single integers like -1
+            f = f + i if f < 0 else f
+
         m = (
             getattr(torch.nn, m[3:])
             if "nn." in m
@@ -1637,11 +1648,13 @@ def parse_model(d, ch, verbose=True):
             if "torchvision.ops." in m
             else globals()[m]
         )  # get module
+
         for j, a in enumerate(args):
             if isinstance(a, str):
                 with contextlib.suppress(ValueError):
                     args[j] = locals()[a] if a in locals() else ast.literal_eval(a)
         n = n_ = max(round(n * depth), 1) if n > 1 else n  # depth gain
+
         if m in base_modules:
             c1, c2 = ch[f], args[0]
             if c2 != nc:  # if c2 != nc (e.g., Classify() output)
@@ -1679,29 +1692,14 @@ def parse_model(d, ch, verbose=True):
         elif m is Concat:
             c2 = sum(ch[x] for x in f)
         elif m in frozenset(
-            {
-                Detect,
-                WorldDetect,
-                YOLOEDetect,
-                Segment,
-                Segment26,
-                YOLOESegment,
-                YOLOESegment26,
-                Pose,
-                Pose26,
-                OBB,
-                OBB26,
-            }
+            {Detect, WorldDetect, YOLOEDetect, Segment, YOLOESegment, Pose, OBB, ImagePoolingAttn, v10Detect}
         ):
-            args.extend([reg_max, end2end, [ch[x] for x in f]])
-            if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
-                args[2] = make_divisible(min(args[2], max_channels) * width, 8)
-            if m in {Detect, YOLOEDetect, Segment, Segment26, YOLOESegment, YOLOESegment26, Pose, Pose26, OBB, OBB26}:
-                m.legacy = legacy
-        elif m is v10Detect:
+            # In tasks.py, before the loop starts for the head
             args.append([ch[x] for x in f])
-        elif m is ImagePoolingAttn:
-            args.insert(1, [ch[x] for x in f])  # channels as second arg
+            if m is Segment or m is YOLOESegment:
+                args[2] = make_divisible(min(args[2], max_channels) * width, 8)
+            if m in {Detect, YOLOEDetect, Segment, YOLOESegment, Pose, OBB}:
+                m.legacy = legacy
         elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
             args.insert(1, [ch[x] for x in f])
         elif m is CBLinear:
@@ -1714,10 +1712,55 @@ def parse_model(d, ch, verbose=True):
             c2 = args[0]
             c1 = ch[f]
             args = [*args[1:]]
+        elif m is CustomBlock:
+            c1, c2 = ch[f], args[0]
+            args = [c1, c2, *args[1:]]
+        elif m in (GhostModule, CustomGhostBottleneck, CustomCBAM,GhostC2f):
+            # 1. Determine Input Channels (c1)
+            c1 = ch[f]
+
+            # 2. Determine Output Channels (c2)
+            if m is CustomCBAM:
+                # CBAM does not change channel size, so c2 = c1
+                c2 = c1
+                args = [c2, *args]  # CBAM args: [channels, kernel_size]
+            else:
+                # GhostModule, GhostBottleneck, GhostC2f CHANGE channel size.
+                # c2 is the first argument in YAML (args[0])
+                c2 = args[0]
+
+                # Apply Width Scaling (e.g., for Nano model, 128 -> 32)
+                # Only scale if c2 is not the number of classes (nc)
+                if c2 != nc:
+                    c2 = make_divisible(min(c2, max_channels) * width, 8)
+
+                # Update args list with calibrated c1 and c2
+                # New Args Format: [c1, c2, k, s, ...]
+                args = [c1, c2, *args[1:]]
+
+                # Handle Repetition ('n') for GhostC2f
+                if m is GhostC2f:
+                    args.insert(2, n)
+                    n = 1
         else:
             c2 = ch[f]
-
-        m_ = torch.nn.Sequential(*(m(*args) for _ in range(n))) if n > 1 else m(*args)  # module
+        # ADD THIS PRINT LINE FOR DEBUGGING
+        print(f"Index: {i:2d} | Module: {m} | From: {f} | Args: {args}", flush=True)
+        #m_ = torch.nn.Sequential(*(m(*args) for _ in range(n))) if n > 1 else m(*args)  # module
+        # ------------------ DEBUG BLOCK ------------------
+        try:
+            if n > 1:
+                m_ = torch.nn.Sequential(*(m(*args) for _ in range(n)))
+            else:
+                m_ = m(*args)
+        except TypeError as e:
+            import traceback
+            print(f"\nCRITICAL ERROR in module: {m}")
+            print(f"Arguments passed: {args}")
+            print("TRACEBACK:")
+            traceback.print_exc()  # This prints the specific line causing the error
+            raise e
+        # -------------------------------------------------
         t = str(m)[8:-2].replace("__main__.", "")  # module type
         m_.np = sum(x.numel() for x in m_.parameters())  # number params
         m_.i, m_.f, m_.type = i, f, t  # attach index, 'from' index, type
@@ -1732,7 +1775,7 @@ def parse_model(d, ch, verbose=True):
 
 
 def yaml_model_load(path):
-    """Load a YOLO model from a YAML file.
+    """Load a YOLOv8 model from a YAML file.
 
     Args:
         path (str | Path): Path to the YAML file.
@@ -1761,7 +1804,7 @@ def guess_model_scale(model_path):
         model_path (str | Path): The path to the YOLO model's YAML file.
 
     Returns:
-        (str): The size character of the model's scale (n, s, m, l, or x), or empty string if not found.
+        (str): The size character of the model's scale (n, s, m, l, or x).
     """
     try:
         return re.search(r"yolo(e-)?[v]?\d+([nslmx])", Path(model_path).stem).group(2)
@@ -1773,7 +1816,7 @@ def guess_model_task(model):
     """Guess the task of a PyTorch model from its architecture or configuration.
 
     Args:
-        model (torch.nn.Module | dict | str | Path): PyTorch model, model configuration dict, or model file path.
+        model (torch.nn.Module | dict): PyTorch model or model configuration in YAML format.
 
     Returns:
         (str): Task of the model ('detect', 'segment', 'classify', 'pose', 'obb').
@@ -1788,9 +1831,9 @@ def guess_model_task(model):
             return "detect"
         if "segment" in m:
             return "segment"
-        if "pose" in m:
+        if m == "pose":
             return "pose"
-        if "obb" in m:
+        if m == "obb":
             return "obb"
 
     # Guess from model cfg

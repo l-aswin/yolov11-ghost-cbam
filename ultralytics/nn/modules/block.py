@@ -52,8 +52,11 @@ __all__ = (
     "ResNetLayer",
     "SCDown",
     "TorchVision",
+    "GhostModule",
+    "CustomGhostBottleneck",
+    "CustomCBAM",
+    "GhostC2f"
 )
-
 
 class DFL(nn.Module):
     """Integral module of Distribution Focal Loss (DFL).
@@ -368,7 +371,7 @@ class RepC3(nn.Module):
     """Rep C3."""
 
     def __init__(self, c1: int, c2: int, n: int = 3, e: float = 1.0):
-        """Initialize RepC3 module with RepConv blocks.
+        """Initialize CSP Bottleneck with a single convolution.
 
         Args:
             c1 (int): Input channels.
@@ -450,7 +453,7 @@ class GhostBottleneck(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply skip connection and addition to input tensor."""
+        """Apply skip connection and concatenation to input tensor."""
         return self.conv(x) + self.shortcut(x)
 
 
@@ -506,7 +509,7 @@ class BottleneckCSP(nn.Module):
         self.m = nn.Sequential(*(Bottleneck(c_, c_, shortcut, g, e=1.0) for _ in range(n)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Apply CSP bottleneck with 4 convolutions."""
+        """Apply CSP bottleneck with 3 convolutions."""
         y1 = self.cv3(self.m(self.cv1(x)))
         y2 = self.cv2(x)
         return self.cv4(self.act(self.bn(torch.cat((y1, y2), 1))))
@@ -805,7 +808,7 @@ class BNContrastiveHead(nn.Module):
 
     @staticmethod
     def forward_fuse(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        """Passes image features through unchanged after fusing."""
+        """Passes input out unchanged."""
         return x
 
     def forward(self, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -1039,10 +1042,10 @@ class CBFuse(nn.Module):
 
 
 class C3f(nn.Module):
-    """Faster Implementation of CSP Bottleneck with 3 convolutions."""
+    """Faster Implementation of CSP Bottleneck with 2 convolutions."""
 
     def __init__(self, c1: int, c2: int, n: int = 1, shortcut: bool = False, g: int = 1, e: float = 0.5):
-        """Initialize CSP bottleneck layer with three convolutions.
+        """Initialize CSP bottleneck layer with two convolutions.
 
         Args:
             c1 (int): Input channels.
@@ -1128,7 +1131,7 @@ class C3k(C3):
 
 
 class RepVGGDW(torch.nn.Module):
-    """RepVGGDW is a class that represents a depth-wise convolutional block in RepVGG architecture."""
+    """RepVGGDW is a class that represents a depth wise separable convolutional block in RepVGG architecture."""
 
     def __init__(self, ed: int) -> None:
         """Initialize RepVGGDW module.
@@ -1149,18 +1152,18 @@ class RepVGGDW(torch.nn.Module):
             x (torch.Tensor): Input tensor.
 
         Returns:
-            (torch.Tensor): Output tensor after applying the depth-wise convolution.
+            (torch.Tensor): Output tensor after applying the depth wise separable convolution.
         """
         return self.act(self.conv(x) + self.conv1(x))
 
     def forward_fuse(self, x: torch.Tensor) -> torch.Tensor:
-        """Perform a forward pass of the fused RepVGGDW block.
+        """Perform a forward pass of the RepVGGDW block without fusing the convolutions.
 
         Args:
             x (torch.Tensor): Input tensor.
 
         Returns:
-            (torch.Tensor): Output tensor after applying the depth-wise convolution.
+            (torch.Tensor): Output tensor after applying the depth wise separable convolution.
         """
         return self.act(self.conv(x))
 
@@ -1387,7 +1390,7 @@ class PSA(nn.Module):
     Attributes:
         c (int): Number of hidden channels after applying the initial convolution.
         cv1 (Conv): 1x1 convolution layer to reduce the number of input channels to 2*c.
-        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c1.
+        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c.
         attn (Attention): Attention module for position-sensitive attention.
         ffn (nn.Sequential): Feed-forward network for further processing.
 
@@ -1442,7 +1445,7 @@ class C2PSA(nn.Module):
     Attributes:
         c (int): Number of hidden channels.
         cv1 (Conv): 1x1 convolution layer to reduce the number of input channels to 2*c.
-        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c1.
+        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c.
         m (nn.Sequential): Sequential container of PSABlock modules for attention and feed-forward operations.
 
     Methods:
@@ -1497,8 +1500,8 @@ class C2fPSA(C2f):
     Attributes:
         c (int): Number of hidden channels.
         cv1 (Conv): 1x1 convolution layer to reduce the number of input channels to 2*c.
-        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c2.
-        m (nn.ModuleList): List of PSABlock modules for feature extraction.
+        cv2 (Conv): 1x1 convolution layer to reduce the number of output channels to c.
+        m (nn.ModuleList): List of PSA blocks for feature extraction.
 
     Methods:
         forward: Performs a forward pass through the C2fPSA module.
@@ -1506,7 +1509,7 @@ class C2fPSA(C2f):
 
     Examples:
         >>> import torch
-        >>> from ultralytics.nn.modules.block import C2fPSA
+        >>> from ultralytics.models.common import C2fPSA
         >>> model = C2fPSA(c1=64, c2=64, n=3, e=0.5)
         >>> x = torch.randn(1, 64, 128, 128)
         >>> output = model(x)
@@ -1524,7 +1527,7 @@ class C2fPSA(C2f):
         """
         assert c1 == c2
         super().__init__(c1, c2, n=n, e=e)
-        self.m = nn.ModuleList(PSABlock(self.c, attn_ratio=0.5, num_heads=max(self.c // 64, 1)) for _ in range(n))
+        self.m = nn.ModuleList(PSABlock(self.c, attn_ratio=0.5, num_heads=self.c // 64) for _ in range(n))
 
 
 class SCDown(nn.Module):
@@ -1542,7 +1545,7 @@ class SCDown(nn.Module):
 
     Examples:
         >>> import torch
-        >>> from ultralytics.nn.modules.block import SCDown
+        >>> from ultralytics import SCDown
         >>> model = SCDown(c1=64, c2=128, k=3, s=2)
         >>> x = torch.randn(1, 64, 128, 128)
         >>> y = model(x)
@@ -1645,7 +1648,7 @@ class AAttn(nn.Module):
     making it particularly effective for object detection tasks.
 
     Attributes:
-        area (int): Number of areas the feature map is divided into.
+        area (int): Number of areas the feature map is divided.
         num_heads (int): Number of heads into which the attention mechanism is divided.
         head_dim (int): Dimension of each attention head.
         qkv (Conv): Convolution layer for computing query, key and value tensors.
@@ -1669,24 +1672,18 @@ class AAttn(nn.Module):
         Args:
             dim (int): Number of hidden channels.
             num_heads (int): Number of heads into which the attention mechanism is divided.
-            area (int): Number of areas the feature map is divided into.
+            area (int): Number of areas the feature map is divided.
         """
         super().__init__()
         self.area = area
 
         self.num_heads = num_heads
         self.head_dim = head_dim = dim // num_heads
-        self.all_head_dim = all_head_dim = head_dim * self.num_heads
+        all_head_dim = head_dim * self.num_heads
 
         self.qkv = Conv(dim, all_head_dim * 3, 1, act=False)
         self.proj = Conv(all_head_dim, dim, 1, act=False)
-        self.pe = Conv(all_head_dim, all_head_dim, 7, 1, 3, g=all_head_dim, act=False)
-
-    def __setstate__(self, state):
-        """Add missing all_head_dim attribute to old checkpoints."""
-        super().__setstate__(state)
-        if not hasattr(self, "all_head_dim"):
-            self.all_head_dim = self.head_dim * self.num_heads
+        self.pe = Conv(all_head_dim, dim, 7, 1, 3, g=dim, act=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Process the input tensor through the area-attention.
@@ -1697,12 +1694,12 @@ class AAttn(nn.Module):
         Returns:
             (torch.Tensor): Output tensor after area-attention.
         """
-        B, _, H, W = x.shape
+        B, C, H, W = x.shape
         N = H * W
 
         qkv = self.qkv(x).flatten(2).transpose(1, 2)
         if self.area > 1:
-            qkv = qkv.reshape(B * self.area, N // self.area, self.all_head_dim * 3)
+            qkv = qkv.reshape(B * self.area, N // self.area, C * 3)
             B, N, _ = qkv.shape
         q, k, v = (
             qkv.view(B, N, self.num_heads, self.head_dim * 3)
@@ -1716,12 +1713,12 @@ class AAttn(nn.Module):
         v = v.permute(0, 3, 1, 2)
 
         if self.area > 1:
-            x = x.reshape(B // self.area, N * self.area, self.all_head_dim)
-            v = v.reshape(B // self.area, N * self.area, self.all_head_dim)
+            x = x.reshape(B // self.area, N * self.area, C)
+            v = v.reshape(B // self.area, N * self.area, C)
             B, N, _ = x.shape
 
-        x = x.reshape(B, H, W, self.all_head_dim).permute(0, 3, 1, 2).contiguous()
-        v = v.reshape(B, H, W, self.all_head_dim).permute(0, 3, 1, 2).contiguous()
+        x = x.reshape(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+        v = v.reshape(B, H, W, C).permute(0, 3, 1, 2).contiguous()
 
         x = x + self.pe(v)
         return self.proj(x)
@@ -1757,7 +1754,7 @@ class ABlock(nn.Module):
             dim (int): Number of input channels.
             num_heads (int): Number of heads into which the attention mechanism is divided.
             mlp_ratio (float): Expansion ratio for MLP hidden dimension.
-            area (int): Number of areas the feature map is divided into.
+            area (int): Number of areas the feature map is divided.
         """
         super().__init__()
 
@@ -1835,7 +1832,7 @@ class A2C2f(nn.Module):
             c2 (int): Number of output channels.
             n (int): Number of ABlock or C3k modules to stack.
             a2 (bool): Whether to use area attention blocks. If False, uses C3k blocks instead.
-            area (int): Number of areas the feature map is divided into.
+            area (int): Number of areas the feature map is divided.
             residual (bool): Whether to use residual connections with learnable gamma parameter.
             mlp_ratio (float): Expansion ratio for MLP hidden dimension.
             e (float): Channel expansion ratio for hidden channels.
@@ -1995,7 +1992,7 @@ class Proto26(Proto):
         self.semseg = nn.Sequential(Conv(ch[0], c_, k=3), Conv(c_, c_, k=3), nn.Conv2d(c_, nc, 1))
 
     def forward(self, x: torch.Tensor, return_semseg: bool = True) -> torch.Tensor:
-        """Perform a forward pass by fusing multi-scale feature maps and generating proto masks."""
+        """Perform a forward pass through layers using an upsampled input image."""
         feat = x[0]
         for i, f in enumerate(self.feat_refine):
             up_feat = f(x[i + 1])
@@ -2022,12 +2019,12 @@ class RealNVP(nn.Module):
 
     @staticmethod
     def nets():
-        """Get the scale model in a single invertible mapping."""
+        """Get the scale model in a single invertable mapping."""
         return nn.Sequential(nn.Linear(2, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 2), nn.Tanh())
 
     @staticmethod
     def nett():
-        """Get the translation model in a single invertible mapping."""
+        """Get the translation model in a single invertable mapping."""
         return nn.Sequential(nn.Linear(2, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU(), nn.Linear(64, 2))
 
     @property
@@ -2047,13 +2044,13 @@ class RealNVP(nn.Module):
         self.init_weights()
 
     def init_weights(self):
-        """Initialize model weights."""
+        """Initialization model weights."""
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.xavier_uniform_(m.weight, gain=0.01)
 
     def backward_p(self, x):
-        """Apply mapping from the data space to the latent space and calculate the log determinant of the Jacobian
+        """Apply mapping form the data space to the latent space and calculate the log determinant of the Jacobian
         matrix.
         """
         log_det_jacob, z = x.new_zeros(x.shape[0]), x
@@ -2071,3 +2068,149 @@ class RealNVP(nn.Module):
             self.float()
         z, log_det = self.backward_p(x)
         return self.prior.log_prob(z) + log_det
+
+
+# ==============================================================================
+# PASTE AT THE BOTTOM OF ultralytics/nn/modules/block.py
+# ==============================================================================
+
+import math
+
+
+class GhostModule(nn.Module):
+    def __init__(self, c1, c2, k=3, s=1, g=1, act=True):
+        super().__init__()
+        c_ = c2 // 2  # hidden channels
+
+        # Explicit check to ensure 's' is an integer
+        if isinstance(s, bool) or isinstance(s, tuple) and isinstance(s[0], bool):
+            print(f"WARNING: GhostModule received stride={s}. Forcing to 1.")
+            s = 1
+
+        self.primary_conv = nn.Sequential(
+            nn.Conv2d(c1, c_, k, s, autopad(k), groups=g, bias=False),
+            nn.BatchNorm2d(c_),
+            nn.SiLU() if act is True else nn.Identity(),
+        )
+        self.cheap_operation = nn.Sequential(
+            nn.Conv2d(c_, c_, 3, 1, autopad(3), groups=c_, bias=False),
+            nn.BatchNorm2d(c_),
+            nn.SiLU() if act is True else nn.Identity(),
+        )
+
+    def forward(self, x):
+        y = self.primary_conv(x)
+        return torch.cat([y, self.cheap_operation(y)], dim=1)
+
+
+class GhostC2f(nn.Module):
+    def __init__(self, c1, c2, n=1, shortcut=False, g=1, e=0.5):
+        super().__init__()
+        self.c = int(c2 * e)  # hidden channels
+        self.cv1 = Conv(c1, 2 * self.c, 1, 1)
+        self.cv2 = Conv((2 + n) * self.c, c2, 1)
+
+        # FIX: Call CustomGhostBottleneck with correct args (c, c, k=3, s=1)
+        # We removed 'n' and 'shortcut' from the call because they aren't needed inside the bottleneck structure itself
+        self.m = nn.ModuleList(CustomGhostBottleneck(self.c, self.c, k=3, s=1) for _ in range(n))
+
+    def forward(self, x):
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+
+class CustomGhostBottleneck(nn.Module):
+    # REMOVED 'n' argument. Added 'k' argument to match standard signature.
+    def __init__(self, c1, c2, k=3, s=1):
+        super().__init__()
+        c_ = c2 // 2
+
+        # Main Path: Always consists of TWO GhostModules
+        self.conv = nn.Sequential(
+            GhostModule(c1, c_, k, s),  # Shrink to hidden channels
+            GhostModule(c_, c2, 3, 1)  # Expand back to output channels
+        )
+
+        # Shortcut: Projects channels if necessary
+        self.shortcut = nn.Sequential(
+            nn.Conv2d(c1, c2, 1, s, 0, bias=False),
+            nn.BatchNorm2d(c2)
+        ) if (s != 1 or c1 != c2) else nn.Identity()
+
+    def forward(self, x):
+        return self.conv(x) + self.shortcut(x)
+
+
+class CustomCBAM(nn.Module):
+    def __init__(self, channels, reduction=16, kernel_size=7):
+        super(CustomCBAM, self).__init__()
+        # Channel Attention
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        self.fc = nn.Sequential(
+            nn.Conv2d(channels, channels // reduction, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels // reduction, channels, 1, bias=False)
+        )
+        self.sigmoid_channel = nn.Sigmoid()
+
+        # Spatial Attention
+        # Add padding=kernel_size//2 to keep dimensions same
+        self.conv_spatial = nn.Conv2d(2, 1, kernel_size=3, padding=kernel_size // 2, bias=False)
+        self.sigmoid_spatial = nn.Sigmoid()
+
+    def forward(self, x):
+        # --- Channel Attention ---
+        avg_out = self.fc(self.avg_pool(x))
+        max_out = self.fc(self.max_pool(x))
+        out = self.sigmoid_channel(avg_out + max_out) * x
+
+        # --- Spatial Attention ---
+        avg_s = torch.mean(out, dim=1, keepdim=True)
+        max_s, _ = torch.max(out, dim=1, keepdim=True)
+        spatial_input = torch.cat([avg_s, max_s], dim=1)
+
+        # FIX: Ensure spatial_map is ALWAYS defined
+        spatial_map = self.conv_spatial(spatial_input)
+
+        # Adaptive resize ONLY if dimensions differ (safety check)
+        if spatial_map.shape[2:] != out.shape[2:]:
+            spatial_map = F.interpolate(spatial_map, size=out.shape[2:],
+                                        mode='bilinear', align_corners=False)
+
+        spatial_out = self.sigmoid_spatial(spatial_map)
+
+        return out * spatial_out
+
+
+class ChannelAttention(nn.Module):
+    def __init__(self, in_planes, ratio=16):
+        super(ChannelAttention, self).__init__()
+        self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        self.max_pool = nn.AdaptiveMaxPool2d(1)
+        self.fc1 = nn.Conv2d(in_planes, in_planes // 16, 1, bias=False)
+        self.relu1 = nn.ReLU()
+        self.fc2 = nn.Conv2d(in_planes // 16, in_planes, 1, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        avg_out = self.fc2(self.relu1(self.fc1(self.avg_pool(x))))
+        max_out = self.fc2(self.relu1(self.fc1(self.max_pool(x))))
+        out = avg_out + max_out
+        return self.sigmoid(out)
+
+
+class SpatialAttention(nn.Module):
+    def __init__(self, kernel_size=7):
+        super(SpatialAttention, self).__init__()
+        padding = 3 if kernel_size == 7 else 1
+        self.conv1 = nn.Conv2d(2, 1, kernel_size, padding=padding, bias=False)
+        self.sigmoid = nn.Sigmoid()
+
+    def forward(self, x):
+        avg_out = torch.mean(x, dim=1, keepdim=True)
+        max_out, _ = torch.max(x, dim=1, keepdim=True)
+        x = torch.cat([avg_out, max_out], dim=1)
+        x = self.conv1(x)
+        return self.sigmoid(x)

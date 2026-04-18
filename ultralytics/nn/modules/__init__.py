@@ -16,7 +16,9 @@ Examples:
     >>> torch.onnx.export(m, x, f)
     >>> subprocess.run(f"onnxslim {f} {f} && open {f}", shell=True, check=True)  # pip install onnxslim
 """
-
+from .custom_modules import CustomBlock 
+from .CustomCBAM import CustomCBAM
+from .CustomGhostBottleneck import CustomGhostBottleneck
 from .block import (
     C1,
     C2,
@@ -78,7 +80,6 @@ from .conv import (
 )
 from .head import (
     OBB,
-    OBB26,
     Classify,
     Detect,
     LRPCHead,
@@ -86,11 +87,9 @@ from .head import (
     Pose26,
     RTDETRDecoder,
     Segment,
-    Segment26,
     WorldDetect,
     YOLOEDetect,
     YOLOESegment,
-    YOLOESegment26,
     v10Detect,
 )
 from .transformer import (
@@ -119,7 +118,6 @@ __all__ = (
     "ELAN1",
     "MLP",
     "OBB",
-    "OBB26",
     "PSA",
     "SPP",
     "SPPELAN",
@@ -166,7 +164,6 @@ __all__ = (
     "MSDeformAttn",
     "MaxSigmoidAttnBlock",
     "Pose",
-    "Pose26",
     "Proto",
     "RTDETRDecoder",
     "RepC3",
@@ -176,7 +173,6 @@ __all__ = (
     "ResNetLayer",
     "SCDown",
     "Segment",
-    "Segment26",
     "SpatialAttention",
     "TorchVision",
     "TransformerBlock",
@@ -185,6 +181,5 @@ __all__ = (
     "WorldDetect",
     "YOLOEDetect",
     "YOLOESegment",
-    "YOLOESegment26",
     "v10Detect",
 )
